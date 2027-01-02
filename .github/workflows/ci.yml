@@ -1,0 +1,160 @@
+name: CI
+
+# push runs only on main: a feature branch is tested by its pull_request run
+# (the merge result), not twice.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Every job runs on a GitHub-hosted runner, a fresh machine per job. Never add a
+# self-hosted runner label here: this repository takes pull requests from forks,
+# and a fork's code runs in these jobs. Those runs get a read-only token and no
+# secrets, so keep it that way: no pull_request_target, no write permissions.
+jobs:
+  # This repository is SHA-256: actions/checkout needs v6.0.3 or newer.
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Pinned: ruff 0.16 widened its default rule set, and ruff.toml names its own.
+      - name: Ruff
+        run: |
+          pip install 'ruff~=0.16.0'
+          ruff check .
+      - name: Manifests parse and versions agree
+        run: python scripts/ci/check_manifests.py
+      - name: CI script tests
+        run: python -B -m unittest discover -s scripts/ci -p 'test_*.py'
+      # One file per call: `bash -n a b` checks only a.
+      - name: Shell syntax
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            echo "bash -n $f"
+            bash -n "$f" || rc=1
+          done < <(git ls-files '*.sh')
+          echo "sh -n plugin/ai-connect/bin/ai-connect"
+          sh -n plugin/ai-connect/bin/ai-connect || rc=1
+          exit $rc
+      - name: PowerShell syntax
+        shell: pwsh -NoProfile -NonInteractive -Command ". '{0}'"
+        run: |
+          $bad = 0
+          foreach ($f in git ls-files '*.ps1' '*.psm1') {
+            Write-Host "parse $f"
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad = 1 }
+          }
+          exit $bad
+
+  # Its own job: the CLI is a third-party npm package whose postinstall runs,
+  # so it does not share a runner with the other checks. No secrets and no
+  # login: validate only reads the manifests.
+  plugin-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # Pinned: --strict fails on warnings, and a newer CLI can add some.
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.354
+      - name: Validate the marketplace
+        run: claude plugin validate --strict .
+      - name: Validate the plugin
+        run: claude plugin validate --strict plugin/ai-connect
+
+  # Windows is the slow leg: the tests job drops it when every changed file is
+  # Markdown (*.md). docs/ also holds scripts tested on Windows.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows: ${{ steps.decide.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The diff needs the base commit of the pull request or push.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Does this change need the Windows tests?
+        id: decide
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python -B scripts/ci/windows_needed.py >> "$GITHUB_OUTPUT"
+
+  tests:
+    # These suites start a Bridge on loopback ports and drive fake system tools.
+    # GitHub-hosted runners only: a throwaway machine is where that belongs.
+    name: tests (${{ matrix.os }})
+    needs: changes
+    # !cancelled(): the suites still run, on both systems, if `changes` failed.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only an explicit 'false' drops Windows; no answer keeps it.
+        os: ${{ fromJSON(needs.changes.outputs.windows == 'false' && '["linux"]' || '["linux","windows-latest"]') }}
+    # "linux" is the matrix value so the check keeps its name, "tests (linux)".
+    runs-on: ${{ matrix.os == 'linux' && 'ubuntu-latest' || matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
+    defaults:
+      run:
+        working-directory: plugin/ai-connect
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Without pwsh the PowerShell tests only skip, so fail here by name.
+      - name: Check pwsh is present
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: command -v pwsh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the plugin's pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt pytest-xdist==3.8.0
+      # Two pytest runs, not one: each directory has its own conftest.py imported
+      # as `conftest`, and one run collects them order-dependently.
+      # -rs lists every skipped test and why.
+      # Every Verb-Noun call in the .ps1 files must resolve. On Windows, where
+      # they run and where their modules exist.
+      - name: PowerShell static check
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: ./scripts/check-powershell.ps1
+      - name: Run the ai-connect suite
+        run: python -m pytest tests -q -rs -n auto -p no:cacheprovider
+      - name: Run the vpn tooling suite
+        if: ${{ !cancelled() }}
+        run: python -m pytest vpn/tests -q -rs -n auto -p no:cacheprovider

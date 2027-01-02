@@ -1,0 +1,86 @@
+#!/bin/sh
+# ai-connect: the console entry point (Linux, macOS, Git Bash). See ai_connect_cli.py.
+# Link it onto PATH, e.g.: ln -s "<plugin>/bin/ai-connect" ~/.local/bin/ai-connect
+#
+# The Python: the plugin's own venv first (the per-user one that install.sh /
+# install.cmd make, where AI_CONNECT_VENV / AI_CONNECT_HOME put it, then one
+# inside the plugin), else python3, python or py -3 from PATH. Git Bash ships without python3, so every
+# candidate is tried, and when none works this says so on stderr and exits 127:
+# never a silent success. Shell built-ins only up to that point.
+
+self=$0
+# Follow the ~/.local/bin symlink back to the plugin
+while [ -L "$self" ] && command -v readlink >/dev/null 2>&1; do
+    target=$(readlink "$self")
+    case $target in
+        /*) self=$target ;;
+        *) self=${self%/*}/$target ;;
+    esac
+done
+case $self in
+    */*) here=${self%/*} ;;
+    *) here=. ;;
+esac
+plugin=$(cd "$here/.." && pwd -P)
+cli="$plugin/ai_connect_cli.py"
+
+works() {
+    "$@" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
+# A venv the installer made records the requirements it installed: say so when this plugin's
+# requirements.txt differs. Warns only; pip is never run from here
+STALE='import hashlib,pathlib,sys; d=pathlib.Path(sys.argv[1])/".ai-connect-requirements.sha256"; w=hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes().replace(bytes([13]),bytes())).hexdigest(); sys.exit(0 if d.is_file() and d.read_text().strip()==w else 1)'
+
+# The per-user venv (install.sh, install.cmd, deploy) first: a plugin update keeps it. It is where the
+# installers put it: AI_CONNECT_VENV, else AI_CONNECT_HOME/venv, else the default, which is looked for
+# only under an absolute HOME, so it is never a path relative to the directory this runs in
+stable=""
+stable_windows=""
+if [ -n "${AI_CONNECT_VENV:-}" ]; then
+    stable=$AI_CONNECT_VENV
+elif [ -n "${AI_CONNECT_HOME:-}" ]; then
+    stable=$AI_CONNECT_HOME/venv
+else
+    case ${HOME:-} in
+        /*)
+            stable=$HOME/.local/share/ai-connect/venv
+            stable_windows=$HOME/AppData/Local/ai-connect/venv
+            ;;
+    esac
+fi
+run_venv() {
+    venv=$1
+    shift
+    [ -n "$venv" ] || return 0
+    # First pass: only a venv the installer marked, so a leftover deploy venv does not come before it
+    if [ "$marked_only" = 1 ] && [ "$venv" != "${AI_CONNECT_VENV:-}" ] && [ ! -e "$venv/.ai-connect-installer" ]; then
+        return 0
+    fi
+    for candidate in "$venv/bin/python" "$venv/Scripts/python.exe"; do
+        if [ -x "$candidate" ] && works "$candidate"; then
+            # The installer's mark or a recorded digest (deploy's venv has only that) says which pins it has
+            if { [ -e "$venv/.ai-connect-installer" ] || [ -e "$venv/.ai-connect-requirements.sha256" ]; } \
+                    && ! "$candidate" -I -c "$STALE" "$venv" "$plugin/requirements.txt" >/dev/null 2>&1; then
+                echo "ai-connect: the venv's dependencies are stale - re-run the installer: $plugin/install.sh --update (Windows: install.cmd -Update)" >&2
+            fi
+            exec "$candidate" "$cli" "$@"
+        fi
+    done
+}
+for marked_only in 1 0; do
+    for each in "$stable" "$stable_windows" "$plugin/venv"; do
+        run_venv "$each" "$@"
+    done
+done
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && works "$candidate"; then
+        exec "$candidate" "$cli" "$@"
+    fi
+done
+if command -v py >/dev/null 2>&1 && works py -3; then
+    exec py -3 "$cli" "$@"
+fi
+echo "ai-connect: no Python 3.11 or newer found (tried the per-user venv, $plugin/venv, python3, python, py -3)." >&2
+echo "ai-connect: install Python 3.11+, or run the plugin's install.sh / install.cmd to make its venv." >&2
+exit 127

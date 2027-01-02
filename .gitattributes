@@ -1,0 +1,9 @@
+# Shell scripts must keep LF endings, or bash fails on the shebang after a Windows
+# autocrlf checkout ("bad interpreter: /usr/bin/env bash^M").
+*.sh text eol=lf
+# Same for .py/.ps1/.psm1. Not *.cmd/*.bat: cmd.exe prefers CRLF.
+*.py text eol=lf
+*.ps1 text eol=lf
+*.psm1 text eol=lf
+# The POSIX launcher has no extension for the *.sh rule to match
+plugin/ai-connect/bin/ai-connect text eol=lf

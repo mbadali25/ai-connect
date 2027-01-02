@@ -1,0 +1,37 @@
+# ruff configuration for AI Connect.
+#
+# CI runs `ruff check .` from the repository root (pinned `ruff~=0.16.0`). The
+# rule set and ignores below were carried over with the code from the repository
+# it was developed in.
+
+line-length = 110
+
+[lint]
+# Named, not inherited. These four are ruff's DEFAULT set as of the baseline
+# above; ruff 0.16 widened the default (ISC004, I001, RUF100 and more), and with
+# no `select` here an unpinned `ruff check .` went from 0 to 1493 findings on
+# code nobody touched. Widening the set is a decision to make here, on purpose,
+# with its own baseline - not something a `pip install -U` makes for you.
+select = ["E4", "E7", "E9", "F"]
+ignore = [
+  # E701/E702 — multiple statements on one line (colon / semicolon).
+  # 66 of the 72 baselined findings. This is the house style for guard clauses
+  # and one-line helpers in scripts meant to be read top-to-bottom, e.g.
+  #     def die(m, c=2): eprint(f"notify: {m}"); sys.exit(c)
+  # Splitting those across six lines makes the scripts longer without making
+  # them clearer.
+  "E701",
+  "E702",
+
+  # E741 — ambiguous variable name. All 5 findings are `l` as a comprehension
+  # variable for "line" or "label":
+  #     lines = [l for l in text.splitlines() if l.strip()]
+  # The scope is one expression. Worth revisiting if `l` ever escapes a
+  # comprehension into a real function body — that is when the rule earns its keep.
+  "E741",
+]
+
+[lint.per-file-ignores]
+# Test files legitimately import fixtures they do not directly reference and
+# assert on values they do not use.
+"**/_test/**" = ["F401", "F811"]
