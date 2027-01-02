@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.11] - 2027-01-02
+
+### Fixed
+
+- CLDDEV-407: an idle session could be left without a watcher until its next turn. A connected watcher whose
+  connection dropped on its side only exited when another watcher held the retry lock, although that one,
+  turned away by the dead connection, was about to give up too. It now waits up to about 90 s for the lock.
+  The same holds for a watcher whose refused token is accepted again. A new watcher still exits at once.
+- The comment on the longest join code no longer says that every join is plain HTTP.
+
 ## [0.4.10] - 2027-01-02
 
 Tests only: the docstrings of two test modules name their ticket alone. No behaviour change.

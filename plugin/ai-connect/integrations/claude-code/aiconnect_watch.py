@@ -19,7 +19,8 @@ pushes, nothing polls.
   does, reading config.yaml again before each try.
 - While the Bridge turns no second watcher away (it is down, or refused the
   token), a lock file does: one watcher per session keeps trying for each of
-  the two (so at most two), the others exit quietly.
+  the two (so at most two), the others exit quietly. One that the Bridge had
+  accepted waits up to 90 s for the other to give up before it exits.
 
 Exit codes: 2 = message (wakes the session), 0 = another watcher runs,
 1 = error.
@@ -67,7 +68,8 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union
 RECONNECT_SECONDS = 5
 # How long to wait at session start for the MCP client to record its name
 NAME_WAIT_SECONDS = 60
-# How many more times a retrying watcher asks after already_watching: 90 s, past the Bridge's ping timeout
+# How many more times a retrying watcher asks after already_watching, and how often one that had a place
+# looks whether that one gave up: 90 s, past the Bridge's ping timeout
 PROVISIONAL_RETRIES = 90 // RECONNECT_SECONDS
 # How often to check that the session still runs
 SESSION_CHECK_SECONDS = 30
@@ -148,6 +150,21 @@ def lock_retries(path: Path) -> int | None:
         return -1  # no lock to be had: retrying without one beats never waking the session
 
 
+async def outwait_retries(path: Path) -> int | None:
+    """lock_retries() for a watcher that had a place, asked again for about 90 s; None if the other stays.
+
+    The other one may be about to give up, turned away by this one's own dropped connection, which
+    the Bridge still holds. Were this one to leave at once, nobody would watch an idle session. Once
+    the Bridge has let that connection go, the other gets through, and this one may leave.
+    """
+    for _ in range(PROVISIONAL_RETRIES):
+        await asyncio.sleep(RECONNECT_SECONDS)
+        taken = lock_retries(path)
+        if taken is not None:
+            return taken
+    return None
+
+
 async def watch(session: str) -> None:
     peer = await session_peer(session)
     if peer is None:
@@ -165,6 +182,8 @@ async def watch(session: str) -> None:
     locked_refused = False
     # already_watching answers in a row to a watcher that holds the retry lock
     turned_away = 0
+    # Whether the Bridge ever accepted this watcher
+    watched = False
     while True:
         answered_already = False
         try:
@@ -174,6 +193,8 @@ async def watch(session: str) -> None:
                 await ws.send(json.dumps({"type": "watch", "peer": peer, "session": session, "since": seen_since(session)}))
                 async for raw in ws:
                     data = json.loads(raw)
+                    if data.get("type") == "watching":
+                        watched = True
                     if data.get("type") == "already_watching":
                         if lock is None:
                             return  # first try: another watcher waits
@@ -216,7 +237,12 @@ async def watch(session: str) -> None:
         if not answered_already:
             turned_away = 0
         if lock is None or locked_refused != refused:
-            taken = lock_retries(retry_lock_path(session, peer, settings, refused))
+            path = retry_lock_path(session, peer, settings, refused)
+            taken = lock_retries(path)
+            # Not a new watcher, or they would pile up, one per turn end; nor for the refused lock,
+            # whose holder does not give up
+            if taken is None and not refused and (watched or lock is not None):
+                taken = await outwait_retries(path)
             if taken is None:
                 return
             if lock is not None and lock >= 0:

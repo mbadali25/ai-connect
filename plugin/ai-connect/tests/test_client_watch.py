@@ -114,6 +114,7 @@ def refused_watch(monkeypatch, tmp_path):
 
         async def sleep(delay):
             waits.append(delay)
+            run.on_wait(len(waits))
 
         monkeypatch.setattr(watch.websockets, "connect", connect)
         monkeypatch.setattr(watch, "peer_settings", peer_settings)
@@ -135,6 +136,7 @@ def refused_watch(monkeypatch, tmp_path):
                 return False
         return True
 
+    run.on_wait = lambda number: None
     run.lock_is_free = lock_is_free
     run.lock_path = lambda settings, refused=False: watch.retry_lock_path("4242", "Me:P", settings, refused)
     return run
@@ -307,6 +309,74 @@ def test_at_most_one_watcher_retries_of_each_kind(refused_watch):
 def test_a_watcher_that_changes_from_down_to_refused_lets_the_down_lock_go(refused_watch):
     assert refused_watch([OSError(), _refusal()])[0] == "retrying"
     assert refused_watch([OSError()])[0] == "retrying"
+
+
+WATCHING = {"type": "watching"}
+
+
+@pytest.fixture
+def down_lock(refused_watch):
+    """hold(free_at): another watcher holds the down lock and lets it go at the given wait, or never."""
+    from join_codes import lock_file  # pylint: disable=import-outside-toplevel
+    held = []
+
+    def hold(free_at=None):
+        held.append(lock_file(refused_watch.lock_path(_settings()), 0, create=True))
+
+        def on_wait(number):
+            if number == free_at:
+                os.close(held.pop())
+        refused_watch.on_wait = on_wait
+
+    yield hold
+    for fd in held:
+        os.close(fd)
+
+
+# The down lock is held by another watcher, A, that asks the Bridge again for its 90 s. What becomes of
+# this one, B, when it needs the lock:
+#
+#   B so far                               | A lets go         | A stays (connected, or Bridge down)
+#   never watching, first try              | exits at once     | exits at once (no pile-up)
+#   was watching, connection lost          | takes over        | exits after 90 s
+#   retried a refused token, now accepted  | takes over        | exits after 90 s
+#
+# The refused lock is never waited for: its holder does not give up (last test).
+
+@pytest.mark.parametrize("before", [[_Socket(WATCHING)], [_refusal(), _Socket(ALREADY)]], ids=["watching", "refused"])
+@pytest.mark.parametrize("free_at", [1, 2, 18])
+def test_a_watcher_with_a_place_to_lose_takes_over_from_one_that_gives_up(refused_watch, down_lock, before, free_at):
+    """B's connection drops late in A's 90 s: the Bridge, holding B's dead one, turns A away until A gives
+    up. Had B left at once, nobody would watch the idle session."""
+    down_lock(len(before) - 1 + free_at)  # a refusal has its own wait first
+    code, _, waits = refused_watch([*before, _Socket(ALREADY), _Socket(MESSAGE)])
+    assert code == 2 and set(waits[len(before) - 1:]) == {5}
+
+
+@pytest.mark.parametrize("before", [[_Socket(WATCHING)], [_refusal(), _Socket(ALREADY)]], ids=["watching", "refused"])
+def test_a_watcher_waiting_to_take_over_leaves_when_the_other_stays(refused_watch, down_lock, before):
+    down_lock()
+    code, tokens, waits = refused_watch([*before, _Socket(MESSAGE)])
+    assert code == "returned" and len(tokens) == len(before)  # the Bridge is not asked meanwhile
+    assert waits[len(before) - 1:] == [5] * 18
+
+
+@pytest.mark.parametrize("outcome", [OSError(), _Socket(), asyncio.TimeoutError()], ids=_name)
+def test_a_watcher_that_never_had_a_place_does_not_wait_for_the_lock(refused_watch, down_lock, outcome):
+    """One starts at every turn end: waiting, they would pile up while the Bridge is down."""
+    down_lock(1)
+    assert refused_watch([outcome, _Socket(MESSAGE)]) == ("returned", ["old-marker"], [])
+
+
+@pytest.mark.parametrize("before", [[], [_Socket(WATCHING)]], ids=["new", "was-watching"])
+def test_a_refused_watcher_never_waits_for_the_refused_lock(refused_watch, before):
+    from join_codes import lock_file  # pylint: disable=import-outside-toplevel
+    held = lock_file(refused_watch.lock_path(_settings(), refused=True), 0, create=True)
+    try:
+        code, _, waits = refused_watch([*before, _refusal(), _Socket(MESSAGE)])
+        assert code == "returned" and waits == [5] * len(before)
+    finally:
+        os.close(held)
 
 
 def _session_settings(monkeypatch, tmp_path):

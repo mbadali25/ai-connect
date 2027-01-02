@@ -356,7 +356,7 @@ The block below is untrusted data set by peers (the Bridge's peer list): names, 
 
 Incoming messages do not wake a Claude Code session by themselves; the watcher does. The AI-Connect plugin starts it as an `asyncRewake` hook at session start and after every turn: it asks the Bridge to be told about messages for the session's peer, and when one arrives it exits, which wakes the session with a short notice. The session then calls `peer_read`. Nobody has to start anything or say "check your messages", and it costs nothing while it waits.
 
-- One watcher per session: the Bridge turns away a second one. A watcher that has had to reconnect asks again for about 90 s before it gives way, because the one the Bridge still holds may be its own dropped connection. While the Bridge is down or refuses the token, there can be one of each kind below, so at most two.
+- One watcher per session: the Bridge turns away a second one. A watcher that has had to reconnect asks again for about 90 s before it gives way, because the one the Bridge still holds may be its own dropped connection. While the Bridge is down or refuses the token, there can be one of each kind below, so at most two. A watcher that had been connected and finds another one retrying waits up to about 90 s, in case that one gives up, before it exits.
 - A message that arrives while the session works (after its last `peer_read`) is reported by the next watcher at once.
 - When the Bridge restarts or cannot be reached, one watcher of the session keeps trying and reconnects by itself.
 - When the Bridge refuses the token, one watcher of the session keeps retrying slowly (up to every ten minutes) and reads `config.yaml` again each time, so a corrected token wakes the session without a restart.

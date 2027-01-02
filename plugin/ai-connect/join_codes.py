@@ -67,8 +67,8 @@ HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 DEFAULT_EXPIRY_SECONDS = 3600
 MIN_EXPIRY_SECONDS = 60
 MAX_EXPIRY_SECONDS = 7 * 86400
-# The longest code `bridge invite` makes without --allow-long-expiry: the join is plain HTTP in this
-# release, so a code that lives longer is longer to intercept and redeem
+# The longest code `bridge invite` makes without --allow-long-expiry: a code without a certificate
+# fingerprint is redeemed over plain HTTP, and one that lives longer is longer to intercept and redeem
 SAFE_MAX_EXPIRY_SECONDS = 86400
 # Used and expired invites stay this long, so `bridge list` can show them, then go
 KEEP_SECONDS = 7 * 86400
